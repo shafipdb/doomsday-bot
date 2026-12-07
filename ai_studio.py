@@ -122,9 +122,11 @@ RATIOS = ["1:1", "9:16", "16:9", "4:5", "3:4", "4:3", "2:3", "3:2", "21:9"]
 DEFAULTS = {"image": "nano-banana-2", "edit": "nano-banana-2-edit", "video": "seedance-pro-fast",
             "animate": "seedance-pro-fast-i2v", "ratio": "1:1"}
 
+TICKETS_ENABLED = True
+
+HELP_TICKETS = "🎟️ Tickets: send any normal message (like \"status\") for a live Star Cineplex check.\n\n"
+HELP_NO_TICKETS = "✍️ Just send any text and I'll make an image of it.\n\n"
 HELP = (
-    "🤖 Doomsday bot\n\n"
-    "🎟️ Tickets: send any normal message (like \"status\") for a live Star Cineplex check.\n\n"
     "🎨 AI images & videos:\n"
     "/image <prompt> – make an image\n"
     "/video <prompt> – make a video\n"
@@ -151,8 +153,13 @@ class MuapiError(Exception):
     pass
 
 
-def init(token):
-    global _api, _token
+def help_text():
+    return "🤖 Doomsday bot\n\n" + (HELP_TICKETS if TICKETS_ENABLED else HELP_NO_TICKETS) + HELP
+
+
+def init(token, tickets=True):
+    global _api, _token, TICKETS_ENABLED
+    TICKETS_ENABLED = tickets
     _token = token
     _api = f"https://api.telegram.org/bot{token}"
 
@@ -497,7 +504,7 @@ def handle_message(msg, state):
         return False
 
     if cmd == "help":
-        say(chat_id, HELP)
+        say(chat_id, help_text())
     elif cmd in ("image", "imagine"):
         if rest:
             start_job(state, chat_id, msg_id, "image", rest)

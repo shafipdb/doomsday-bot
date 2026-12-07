@@ -21,6 +21,8 @@ Settings (environment variables)
   MAX_RUNTIME_MIN      0 = run forever (own computer / server);
                        GitHub Actions sets 28 so each run ends before the next
   MUAPI_API_KEY        from muapi.ai, for the AI features (optional)
+  TICKET_CHECKS        "on" (default) or "off". Off = AI bot only: no Star Cineplex
+                       checks, and any normal message makes an image
   AI_DRAIN_MIN         default 20: at the end of a run, wait up to this long for
                        AI generations that are still running
 """
@@ -34,8 +36,6 @@ import traceback
 from datetime import datetime, timedelta, timezone
 
 import requests
-from playwright.sync_api import sync_playwright
-
 import ai_studio
 
 sys.stdout.reconfigure(line_buffering=True)   # show logs live on GitHub
@@ -53,7 +53,8 @@ DHAKA = timezone(timedelta(hours=6))
 ERROR_ALERT_AFTER = 24  # failed checks in a row (~2 h at 5-min checks) before warning you
 NOT_YET = "bookings open closer to release"
 AI_DRAIN = int(os.environ.get("AI_DRAIN_MIN", "20")) * 60
-ai_studio.init(TOKEN)
+TICKETS = os.environ.get("TICKET_CHECKS", "on").strip().lower() not in ("off", "0", "false", "no")
+ai_studio.init(TOKEN, tickets=TICKETS)
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
@@ -143,6 +144,7 @@ def _find_show_links(page):
 def check_site():
     """level 0 = not on the site, 1 = listed, bookings not open,
     2 = tickets on sale. Raises SiteUnreadable if the site didn't load right."""
+    from playwright.sync_api import sync_playwright   # only needed for ticket checks
     with sync_playwright() as p:
         browser = p.chromium.launch()
         try:
@@ -240,6 +242,13 @@ def handle_message(msg, state):
         traceback.print_exc()
         send("❌ The AI command failed. Check the GitHub log.")
         return
+    if not TICKETS:
+        text = (msg.get("text") or "").strip()
+        if text and not text.startswith("/"):
+            ai_studio.start_job(state, msg["chat"]["id"], msg.get("message_id"), "image", text)
+        else:
+            send(ai_studio.help_text())
+        return
     send("🔎 Checking Star Cineplex now…")
     res = safe_check()
     send(status_text(res))
@@ -250,18 +259,18 @@ def handle_message(msg, state):
 def main():
     state = load_state()
     start = time.time()
-    if not state.get("started"):
+    if TICKETS and not state.get("started"):
         send("✅ Doomsday ticket bot is on. I'll check Star Cineplex every "
              f"{CHECK_EVERY // 60} minutes and message you only when tickets go on "
              "sale. Send me any message (like \"status\") to get a live check.")
         state["started"] = True
         save_state(state)
     if not state.get("ai_announced"):
-        send("🎨 New: I can make AI images and videos too. Send /help to see how.")
+        send("🎨 Doomsday bot now makes AI images and videos. Send /help to see how.")
         state["ai_announced"] = True
         save_state(state)
 
-    next_check = time.time()
+    next_check = time.time() if TICKETS else float("inf")
     while True:
         now = time.time()
         if MAX_RUNTIME and now - start >= MAX_RUNTIME:
