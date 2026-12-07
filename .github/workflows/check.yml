@@ -27,8 +27,9 @@ jobs:
 
       - name: Install
         run: |
-          pip install requests playwright
-          python -m playwright install --with-deps chromium
+          pip install requests
+          # Only needed when TICKET_CHECKS is "on":
+          # pip install playwright && python -m playwright install --with-deps chromium
 
       - name: Run bot
         env:
@@ -36,6 +37,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MAX_RUNTIME_MIN: "28"
           CHECK_EVERY_MIN: "5"
+          TICKET_CHECKS: "off"      # Star Cineplex checks off; AI images/videos only
           MUAPI_API_KEY: ${{ secrets.MUAPI_API_KEY }}   # for AI images/videos
           AI_DRAIN_MIN: "20"
         run: python bot.py
