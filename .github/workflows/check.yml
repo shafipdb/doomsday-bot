@@ -17,7 +17,7 @@ concurrency:
 jobs:
   bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 55        # 28 min online + up to 20 min to finish AI videos
     steps:
       - uses: actions/checkout@v4
 
@@ -36,6 +36,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MAX_RUNTIME_MIN: "28"
           CHECK_EVERY_MIN: "5"
+          MUAPI_API_KEY: ${{ secrets.MUAPI_API_KEY }}   # for AI images/videos
+          AI_DRAIN_MIN: "20"
         run: python bot.py
 
       - name: Save state
