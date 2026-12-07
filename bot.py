@@ -9,6 +9,8 @@ What it does
   * It messages you ONLY when tickets go on sale (once).
   * Send the bot any message ("status", "what's the situation?") and it checks
     the site right then and tells you where things stand.
+  * AI images & videos (see ai_studio.py): /image, /video, photo edits,
+    /animate, /removebg, /upscale, /models, /ratio, /balance, /help.
 
 Settings (environment variables)
   TELEGRAM_BOT_TOKEN   from @BotFather                      (required)
@@ -18,6 +20,9 @@ Settings (environment variables)
   CHECK_EVERY_MIN      default 5
   MAX_RUNTIME_MIN      0 = run forever (own computer / server);
                        GitHub Actions sets 28 so each run ends before the next
+  MUAPI_API_KEY        from muapi.ai, for the AI features (optional)
+  AI_DRAIN_MIN         default 20: at the end of a run, wait up to this long for
+                       AI generations that are still running
 """
 
 import json
@@ -30,6 +35,8 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 from playwright.sync_api import sync_playwright
+
+import ai_studio
 
 sys.stdout.reconfigure(line_buffering=True)   # show logs live on GitHub
 
@@ -45,6 +52,8 @@ API = f"https://api.telegram.org/bot{TOKEN}"
 DHAKA = timezone(timedelta(hours=6))
 ERROR_ALERT_AFTER = 24  # failed checks in a row (~2 h at 5-min checks) before warning you
 NOT_YET = "bookings open closer to release"
+AI_DRAIN = int(os.environ.get("AI_DRAIN_MIN", "20")) * 60
+ai_studio.init(TOKEN)
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
@@ -86,7 +95,8 @@ def send(text, chat_id=CHAT_ID):
 
 def get_updates(offset, wait):
     r = requests.get(f"{API}/getUpdates", timeout=wait + 15, params={
-        "offset": offset, "timeout": wait, "allowed_updates": '["message"]'})
+        "offset": offset, "timeout": wait,
+        "allowed_updates": '["message", "callback_query"]'})
     r.raise_for_status()
     return r.json().get("result", [])
 
@@ -223,6 +233,13 @@ def handle_message(msg, state):
     if chat_id != CHAT_ID:
         send("Sorry, this is a private bot.", chat_id)
         return
+    try:
+        if ai_studio.handle_message(msg, state):   # photos and AI commands
+            return
+    except Exception:
+        traceback.print_exc()
+        send("❌ The AI command failed. Check the GitHub log.")
+        return
     send("🔎 Checking Star Cineplex now…")
     res = safe_check()
     send(status_text(res))
@@ -238,6 +255,10 @@ def main():
              f"{CHECK_EVERY // 60} minutes and message you only when tickets go on "
              "sale. Send me any message (like \"status\") to get a live check.")
         state["started"] = True
+        save_state(state)
+    if not state.get("ai_announced"):
+        send("🎨 New: I can make AI images and videos too. Send /help to see how.")
+        state["ai_announced"] = True
         save_state(state)
 
     next_check = time.time()
@@ -266,7 +287,19 @@ def main():
             if "message" in u:
                 handle_message(u["message"], state)
                 save_state(state)
+            elif "callback_query" in u:
+                cq = u["callback_query"]
+                cq_chat = str(((cq.get("message") or {}).get("chat") or {}).get("id"))
+                if cq_chat == CHAT_ID:
+                    try:
+                        ai_studio.handle_callback(cq, state)
+                    except Exception:
+                        traceback.print_exc()
+                    save_state(state)
     save_state(state)
+    if ai_studio.running_jobs():
+        print(f"[ai] waiting for {ai_studio.running_jobs()} AI job(s) to finish…")
+        ai_studio.wait_for_jobs(AI_DRAIN)
 
 
 if __name__ == "__main__":
