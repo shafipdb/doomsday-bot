@@ -2,18 +2,19 @@
 Star Cineplex -> Telegram bot for Avengers: Doomsday tickets.
 
 What it does
-  * Every 5 minutes it opens the Star Cineplex website in a headless browser
-    and looks for Doomsday with a Buy/Book ticket button.
+  * Every 5 minutes it opens the movie's page on starcineplex.com in a headless
+    browser. Right now that page says "BOOKINGS OPEN CLOSER TO RELEASE".
+    Tickets are on sale once showtimes (links to /shows/.../seats) appear
+    there for any date, or that notice disappears.
   * It messages you ONLY when tickets go on sale (once).
-  * Send the bot any message ("status", "what's the situation?", /status ...)
-    and it checks the site right then and tells you where things stand,
-    e.g. "Not on sale yet - listed as Coming Soon" or "ON SALE".
+  * Send the bot any message ("status", "what's the situation?") and it checks
+    the site right then and tells you where things stand.
 
 Settings (environment variables)
   TELEGRAM_BOT_TOKEN   from @BotFather                      (required)
   TELEGRAM_CHAT_ID     your own chat id, from @userinfobot  (required)
   MOVIE_KEYWORD        default "doomsday"
-  PAGES                comma-separated pages to scan, default the home page
+  MOVIE_URL            default https://starcineplex.com/movies/avengers-doomsday
   CHECK_EVERY_MIN      default 5
   MAX_RUNTIME_MIN      0 = run forever (own computer / server);
                        GitHub Actions sets 28 so each run ends before the next
@@ -21,77 +22,41 @@ Settings (environment variables)
 
 import json
 import os
+import re
+import sys
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse
 
 import requests
 from playwright.sync_api import sync_playwright
 
+sys.stdout.reconfigure(line_buffering=True)   # show logs live on GitHub
+
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 MOVIE = os.environ.get("MOVIE_KEYWORD", "doomsday").strip().lower()
-PAGES = [p.strip() for p in os.environ.get("PAGES", "https://www.cineplexbd.com/").split(",") if p.strip()]
+BASE = os.environ.get("SITE", "https://starcineplex.com").rstrip("/")
+MOVIE_URL = os.environ.get("MOVIE_URL", BASE + "/movies/avengers-doomsday")
 CHECK_EVERY = int(os.environ.get("CHECK_EVERY_MIN", "5")) * 60
 MAX_RUNTIME = int(os.environ.get("MAX_RUNTIME_MIN", "0")) * 60
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 API = f"https://api.telegram.org/bot{TOKEN}"
 DHAKA = timezone(timedelta(hours=6))
 ERROR_ALERT_AFTER = 24  # failed checks in a row (~2 h at 5-min checks) before warning you
+NOT_YET = "bookings open closer to release"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
-SALE_WORDS = [
-    "buy ticket", "buy tickets", "buy now", "book now", "book ticket",
-    "book tickets", "purchase", "get ticket", "get tickets", "select seat",
-]
+SHOW_LINKS_JS = """() => Array.from(document.querySelectorAll('a[href*="/shows/"]')).map(a => a.href)"""
+MOVIE_LINKS_JS = """(m) => Array.from(document.querySelectorAll('a[href*="/movies/"]'))
+  .filter(a => (a.innerText + ' ' + a.getAttribute('href')).toLowerCase().includes(m))
+  .map(a => a.href)"""
+DATE_RE = re.compile(r"\b\d{1,2}\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b", re.I)
 
-# Finds elements that mention the movie, then looks at the surrounding movie
-# "card" (a few parent levels, kept small so another film's button is not
-# counted) for a buy/book ticket button and a link to the movie's page.
-FIND_JS = """
-(args) => {
-  const [movie, saleWords] = args;
-  const hits = [];
-  for (const el of document.querySelectorAll('body *')) {
-    const own = Array.from(el.childNodes)
-      .filter(n => n.nodeType === 3).map(n => n.textContent).join(' ').toLowerCase();
-    const attr = ((el.getAttribute('alt') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
-    if (!own.includes(movie) && !attr.includes(movie)) continue;
-    let box = el, onSale = false, link = null, soon = false;
-    for (let i = 0; i < 6 && box; i++) {
-      const t = (box.innerText || '').toLowerCase();
-      // Stop once the box has grown past one movie card.
-      if (t.length > 700) break;
-      if (box.querySelectorAll('h1,h2,h3,h4,h5,h6').length > 1) break;
-      if (box.querySelectorAll('img').length > 3) break;
-      const buttons = Array.from(box.querySelectorAll('a,button,[role=button],input[type=submit]'))
-        .filter(b => saleWords.some(w => ((b.innerText || b.value || '') + '').toLowerCase().includes(w)));
-      if (buttons.length > 1) break;
-      if (buttons.length === 1) onSale = true;
-      if (t.includes('coming soon') || t.includes('upcoming')) soon = true;
-      if (!link) {
-        const a = box.closest('a[href]') || box.querySelector('a[href]');
-        if (a) link = a.href;
-      }
-      // A box with a poster that has look-alike siblings (same tag and class,
-      // also with a poster) is one card in a list of movies: stop here.
-      const hasImg = b => b.tagName === 'IMG' || b.querySelector('img');
-      const parent = box.parentElement;
-      if (parent && hasImg(box) && Array.from(parent.children).some(c =>
-            c !== box && c.tagName === box.tagName && c.className === box.className && hasImg(c))) break;
-      box = parent;
-    }
-    hits.push({ onSale, soon, link });
-  }
-  return hits;
-}
-"""
 
-BUTTON_JS = """
-(saleWords) => Array.from(document.querySelectorAll('a,button,[role=button],input[type=submit]'))
-  .some(b => !b.closest('header,nav,footer') && b.offsetParent !== null &&
-    saleWords.some(w => ((b.innerText || b.value || '') + '').toLowerCase().includes(w)))
-"""
+class SiteUnreadable(Exception):
+    pass
 
 
 # ---------------------------------------------------------------- state ----
@@ -128,51 +93,82 @@ def get_updates(offset, wait):
 
 # ---------------------------------------------------------- site check ----
 
+def _load(page, url):
+    resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    text = page.inner_text("body")
+    status = resp.status if resp else None
+    print(f"[load] {url} -> {page.url} status={status} title={page.title()!r} "
+          f"chars={len(text)} start={text[:150]!r}")
+    return status, text
+
+
+def _find_show_links(page):
+    """Show links on the page, also after clicking each date tab."""
+    links = set(page.evaluate(SHOW_LINKS_JS))
+    if links:
+        return links
+    buttons = page.locator("button")
+    for i in range(min(buttons.count(), 60)):
+        b = buttons.nth(i)
+        try:
+            label = b.inner_text(timeout=1000)
+            if not DATE_RE.search(label):
+                continue
+            b.click(timeout=3000)
+            page.wait_for_timeout(1500)
+            found = page.evaluate(SHOW_LINKS_JS)
+            if found:
+                print(f"[shows] found under date tab {label!r}")
+                links.update(found)
+                break
+        except Exception:
+            continue
+    return links
+
+
 def check_site():
-    """Returns dict: level 0 = not on the site, 1 = listed but no ticket
-    button, 2 = tickets look on sale; plus url and a coming-soon hint."""
-    level, url, soon = 0, None, False
-    host = urlparse(PAGES[0]).netloc.replace("www.", "")
+    """level 0 = not on the site, 1 = listed, bookings not open,
+    2 = tickets on sale. Raises SiteUnreadable if the site didn't load right."""
     with sync_playwright() as p:
         browser = p.chromium.launch()
         try:
-            page = browser.new_page(user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"))
-            detail_links = []
-            for pg in PAGES:
-                page.goto(pg, wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(6000)          # let the movie list load
-                for _ in range(4):                    # trigger lazy-loaded cards
-                    page.mouse.wheel(0, 2500)
-                    page.wait_for_timeout(800)
-                hits = page.evaluate(FIND_JS, [MOVIE, SALE_WORDS])
-                if not hits and MOVIE in page.inner_text("body").lower():
-                    hits = [{"onSale": False, "soon": False, "link": None}]
-                for h in hits:
-                    level = max(level, 2 if h["onSale"] else 1)
-                    soon = soon or h["soon"]
-                    url = url or h["link"] or pg
-                    link = h["link"]
-                    if link and host in urlparse(link).netloc and link not in detail_links:
-                        detail_links.append(link)
-            # Listed but no button on the list? Look on the movie's own page.
-            if level == 1:
-                for link in detail_links[:3]:
-                    try:
-                        page.goto(link, wait_until="domcontentloaded", timeout=60000)
-                        page.wait_for_timeout(5000)
-                        text = page.inner_text("body").lower()
-                        # a real ticket button, not a "Buy Ticket" menu link
-                        has_button = page.evaluate(BUTTON_JS, SALE_WORDS)
-                        if MOVIE in text and has_button:
-                            level, url = 2, link
-                            break
-                    except Exception:
-                        pass
+            page = browser.new_page(user_agent=UA, locale="en-US")
+            url = MOVIE_URL
+            status, text = _load(page, url)
+            if status == 404 or MOVIE not in text.lower():
+                # Page moved? Look for the movie in the listings.
+                found, site_ok = None, False
+                for lst in (BASE + "/movies?status=coming-soon",
+                            BASE + "/movies?status=now-showing", BASE + "/"):
+                    st, t = _load(page, lst)
+                    if st == 200 and "cineplex" in (t + page.title()).lower():
+                        site_ok = True
+                    links = page.evaluate(MOVIE_LINKS_JS, MOVIE)
+                    if links:
+                        found = links[0]
+                        break
+                if not found:
+                    if not site_ok:
+                        raise SiteUnreadable("Star Cineplex pages did not load properly")
+                    return {"level": 0, "url": BASE, "sure": True}
+                url = found
+                status, text = _load(page, url)
+                if MOVIE not in text.lower():
+                    raise SiteUnreadable("movie page did not load properly")
+            not_yet = NOT_YET in text.lower()
+            shows = _find_show_links(page)
+            print(f"[result] not_yet_notice={not_yet} show_links={len(shows)}")
+            if shows:
+                return {"level": 2, "url": url, "sure": True}
+            if not_yet:
+                return {"level": 1, "url": url, "sure": True}
+            return {"level": 2, "url": url, "sure": False}
         finally:
             browser.close()
-    return {"level": level, "url": url, "soon": soon}
 
 
 def now_text():
@@ -181,17 +177,20 @@ def now_text():
 
 def status_text(res):
     if res is None:
-        return ("⚠️ I couldn't load the Star Cineplex website just now, so I can't "
-                "tell. Try again in a few minutes, or check https://www.cineplexbd.com/")
+        return ("⚠️ I couldn't read the Star Cineplex website just now, so I can't "
+                f"tell. Try again in a few minutes, or check {MOVIE_URL}")
+    if res["level"] == 2 and res["sure"]:
+        return (f"🎟️ ON SALE! Showtimes for Avengers: Doomsday are up on Star Cineplex "
+                f"({now_text()}).\n{res['url']}")
     if res["level"] == 2:
-        return (f"🎟️ ON SALE! Avengers: Doomsday tickets look to be on sale at Star "
-                f"Cineplex ({now_text()}).\n{res['url'] or PAGES[0]}")
+        return ("🎟️ Booking looks OPEN for Avengers: Doomsday — the \"Bookings open closer "
+                f"to release\" notice is gone ({now_text()}). Check now:\n{res['url']}")
     if res["level"] == 1:
-        where = "listed as Coming Soon" if res["soon"] else "listed on the site"
-        return (f"⏳ Not on sale yet ({now_text()}). Avengers: Doomsday is {where}, "
-                "but there's no Buy Ticket button. I'll message you the moment there is.")
+        return (f"⏳ Not on sale yet ({now_text()}). Star Cineplex lists Avengers: Doomsday "
+                "as Coming Soon and says \"Bookings open closer to release\". "
+                "I'll message you the moment booking opens.")
     return (f"❌ Not on sale yet ({now_text()}). Avengers: Doomsday isn't on the Star "
-            "Cineplex website at all yet. I'll message you the moment tickets open.")
+            "Cineplex website at the moment. I'll message you the moment tickets open.")
 
 
 def safe_check():
@@ -209,7 +208,7 @@ def scheduled_check(state):
     if res is None:
         state["errors"] = state.get("errors", 0) + 1
         if state["errors"] == ERROR_ALERT_AFTER:
-            send("⚠️ I haven't been able to load the Star Cineplex website for about "
+            send("⚠️ I haven't been able to read the Star Cineplex website for about "
                  "2 hours. I'll keep trying — you may want to check it yourself.")
         return
     state["errors"] = 0
