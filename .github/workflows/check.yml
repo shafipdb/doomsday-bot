@@ -1,53 +1,24 @@
 name: Doomsday ticket bot
 
-# Each run checks the site every 5 minutes and stays online for 28 minutes to
-# answer your messages instantly. A new run starts every 30 minutes.
+# Not used any more: the bot now runs on a spare Android phone (see README).
+# GitHub's servers are blocked by Star Cineplex's security check, so this
+# workflow stays disabled. Kept only so it can be run by hand.
 on:
-  schedule:
-    - cron: "*/30 * * * *"
-  workflow_dispatch:          # "Run workflow" button, to start it right away
-
-permissions:
-  contents: write             # to save state.json between runs
-
-concurrency:
-  group: doomsday-bot         # never two copies at once
-  cancel-in-progress: false
+  workflow_dispatch:
 
 jobs:
   bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 55        # 28 min online + up to 20 min to finish AI videos
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Install
-        run: |
-          pip install requests
-          # Only needed when TICKET_CHECKS is "on":
-          # pip install playwright && python -m playwright install --with-deps chromium
-
+      - run: pip install requests
       - name: Run bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          MAX_RUNTIME_MIN: "28"
-          CHECK_EVERY_MIN: "5"
-          TICKET_CHECKS: "off"      # Star Cineplex checks off; AI images/videos only
-          MUAPI_API_KEY: ${{ secrets.MUAPI_API_KEY }}   # for AI images/videos
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}   # free images (Cloudflare)
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          AI_DRAIN_MIN: "20"
+          MAX_RUNTIME_MIN: "25"
         run: python bot.py
-
-      - name: Save state
-        if: always()
-        run: |
-          git config user.name "doomsday-bot"
-          git config user.email "doomsday-bot@users.noreply.github.com"
-          git add state.json || true
-          git diff --cached --quiet || (git commit -m "Update bot state" && git pull --rebase && git push)
