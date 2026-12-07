@@ -16,10 +16,13 @@ Commands (only your own chat can use them):
 
 Generations run in background threads, so the ticket checks keep running.
 
-Setting (environment variable / GitHub secret):
-  MUAPI_API_KEY   from muapi.ai
+Settings (environment variables / GitHub secrets):
+  MUAPI_API_KEY   from muapi.ai (paid credits): videos, edits, other models
+  CF_ACCOUNT_ID   Cloudflare account ID   } optional: FREE images with
+  CF_API_TOKEN    Cloudflare API token    } FLUX.1 Schnell (Workers AI)
 """
 
+import base64
 import json
 import os
 import threading
@@ -29,6 +32,9 @@ import traceback
 import requests
 
 MUAPI_KEY = os.environ.get("MUAPI_API_KEY", "").strip()
+CF_ACCOUNT = os.environ.get("CF_ACCOUNT_ID", "").strip()
+CF_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
+CF_READY = bool(CF_ACCOUNT and CF_TOKEN)
 MUAPI = "https://api.muapi.ai/api/v1"
 MAX_JOBS = 3                              # generations running at the same time
 TG_UPLOAD_LIMIT = 49 * 1024 * 1024        # bots can send files up to 50 MB
@@ -39,6 +45,10 @@ TIMEOUTS = {"image": 300, "edit": 300, "tools": 300, "video": 1500, "animate": 1
 #   size "wh":    sends width/height worked out from the chosen ratio
 MODELS = {
     "image": {
+        "cf-flux-schnell": {
+            "name": "FLUX.1 Schnell (FREE, square)", "provider": "cloudflare",
+            "cf_model": "@cf/black-forest-labs/flux-1-schnell", "size": "none",
+            "extra": {"steps": 4}},
         "nano-banana-2": {
             "name": "Nano Banana 2", "endpoint": "nano-banana-2", "size": "ratio",
             "ratios": ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"],
@@ -119,13 +129,14 @@ MODELS = {
 }
 LABELS = {"image": "🖼 Image", "edit": "✏️ Photo edit", "video": "🎬 Video", "animate": "🎞 Photo→video"}
 RATIOS = ["1:1", "9:16", "16:9", "4:5", "3:4", "4:3", "2:3", "3:2", "21:9"]
-DEFAULTS = {"image": "nano-banana-2", "edit": "nano-banana-2-edit", "video": "seedance-pro-fast",
+DEFAULTS = {"image": "cf-flux-schnell" if CF_READY else "nano-banana-2", "edit": "nano-banana-2-edit", "video": "seedance-pro-fast",
             "animate": "seedance-pro-fast-i2v", "ratio": "1:1"}
 
 TICKETS_ENABLED = True
 
 HELP_TICKETS = "🎟️ Tickets: send any normal message (like \"status\") for a live Star Cineplex check.\n\n"
-HELP_NO_TICKETS = "✍️ Just send any text and I'll make an image of it.\n\n"
+HELP_NO_TICKETS = ("✍️ Just send any text and I'll make an image of it"
+                   + (" (free)." if CF_READY else ".") + "\n\n")
 HELP = (
     "🎨 AI images & videos:\n"
     "/image <prompt> – make an image\n"
@@ -315,6 +326,36 @@ def muapi_run(endpoint, payload, timeout_s, on_tick=None, sleep=time.sleep):
     raise MuapiError(f"Timed out after {timeout_s // 60} min. Request ID: {rid}")
 
 
+# ----------------------------------------------------------- cloudflare ----
+
+def cf_run(model, prompt):
+    """Free image generation on Cloudflare Workers AI. Returns JPEG bytes."""
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}/ai/run/{model['cf_model']}"
+    payload = {"prompt": prompt[:2048], **model.get("extra", {})}
+    r = requests.post(url, headers={"Authorization": f"Bearer {CF_TOKEN}"}, json=payload, timeout=180)
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    if r.status_code != 200 or body.get("success") is False:
+        errs = body.get("errors") or []
+        detail = "; ".join(str(e.get("message", e)) for e in errs) or r.text[:200]
+        if r.status_code == 429 or "neuron" in detail.lower() or "limit" in detail.lower():
+            raise MuapiError("Today's free Cloudflare limit is used up. It resets daily. "
+                             "Use /models to pick a paid Muapi model meanwhile.")
+        raise MuapiError(f"Cloudflare error ({r.status_code}): {detail}")
+    image = (body.get("result") or {}).get("image") or body.get("image")
+    if not image:
+        raise MuapiError("Cloudflare returned no image.")
+    return base64.b64decode(image)
+
+
+def send_image_bytes(chat_id, data, caption, reply_to=None):
+    base = {"chat_id": chat_id, "caption": caption, "reply_to_message_id": reply_to}
+    tg("sendPhoto", base, files={"photo": ("image.jpg", data)}, timeout=120)
+    tg("sendDocument", {"chat_id": chat_id}, files={"document": ("image.jpg", data)}, timeout=120)
+
+
 # ----------------------------------------------------------- sending -------
 
 def _kind(url, ctype=""):
@@ -364,6 +405,17 @@ def _job(chat_id, reply_to, category, model_key, prompt, photo_id, ratio):
             edit(chat_id, sid, f"⏳ {model['name']}: working… {elapsed}s")
 
     try:
+        caption = model["name"] + (f"\n{prompt[:900]}" if prompt and not model.get("no_prompt") else "")
+        if model.get("provider") == "cloudflare":
+            print(f"[ai] cloudflare {model['cf_model']}")
+            data = cf_run(model, prompt)
+            send_image_bytes(chat_id, data, caption, reply_to)
+            if sid:
+                try:
+                    tg("deleteMessage", {"chat_id": chat_id, "message_id": sid})
+                except Exception:
+                    pass
+            return
         image_url = None
         if photo_id:
             if sid:
@@ -374,7 +426,6 @@ def _job(chat_id, reply_to, category, model_key, prompt, photo_id, ratio):
         urls = muapi_run(model["endpoint"], payload, TIMEOUTS[category], tick)
         if sid:
             edit(chat_id, sid, "📤 Sending…")
-        caption = model["name"] + (f"\n{prompt[:900]}" if prompt and not model.get("no_prompt") else "")
         send_outputs(chat_id, urls, caption, reply_to)
         if sid:
             try:
@@ -396,15 +447,20 @@ def _report(chat_id, sid, text):
 
 
 def start_job(state, chat_id, reply_to, category, prompt, photo_id=None, model_key=None):
-    if not MUAPI_KEY:
-        say(chat_id, "⚠️ AI features need the MUAPI_API_KEY secret. Add it and restart the bot.")
+    key = model_key or get_setting(state, category)
+    if MODELS[category][key].get("provider") == "cloudflare":
+        if not CF_READY:
+            say(chat_id, "⚠️ The free model needs the CF_ACCOUNT_ID and CF_API_TOKEN secrets. "
+                         "Use /models to pick another model meanwhile.")
+            return
+    elif not MUAPI_KEY:
+        say(chat_id, "⚠️ This model needs the MUAPI_API_KEY secret.")
         return
     with _jobs_lock:
         _jobs[:] = [t for t in _jobs if t.is_alive()]
         if len(_jobs) >= MAX_JOBS:
             say(chat_id, f"⏳ {MAX_JOBS} jobs are already running. Try again when one finishes.")
             return
-        key = model_key or get_setting(state, category)
         t = threading.Thread(target=_job, daemon=True,
                              args=(chat_id, reply_to, category, key, prompt, photo_id,
                                    get_setting(state, "ratio")))
