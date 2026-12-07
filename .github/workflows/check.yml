@@ -39,6 +39,8 @@ jobs:
           CHECK_EVERY_MIN: "5"
           TICKET_CHECKS: "off"      # Star Cineplex checks off; AI images/videos only
           MUAPI_API_KEY: ${{ secrets.MUAPI_API_KEY }}   # for AI images/videos
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}   # free images (Cloudflare)
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           AI_DRAIN_MIN: "20"
         run: python bot.py
 
